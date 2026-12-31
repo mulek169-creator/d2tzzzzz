@@ -95,9 +95,22 @@ static DWORD WINAPI Worker(LPVOID) {
                 BYTE* pl = ((BYTE*(__stdcall*)(void))((BYTE*)client + 0x613C0))();
                 if (pl) {
                     BYTE* pd = *(BYTE**)(pl + 0x14);
-                    BYTE* hq = pd ? *(BYTE**)(pd + 0x18) : 0;
                     if (!getQ) { HMODULE cm = GetModuleHandleA("D2Common.dll"); if (cm) getQ = (QuestFn)GetProcAddress(cm, (LPCSTR)(ULONG_PTR)0x27AC); }
-                    if (hq && getQ) { int v = getQ(hq, 0x28, 0xA); baalVal = v ? 1 : 0; Log("[hotkey] quest Baal w Hellu wynik=%d (%s)", v, baalVal ? "zabity" : "niezabity"); }
+                    if (pd && getQ) {
+                        // pNormal/pNightmare/pHell = PlayerData+0x10/+0x14/+0x18. Dla kazdego logujemy maske flag 0..15 questa 0x28 (Eve of Destruction).
+                        DWORD mask[3] = {0, 0, 0}; bool have = true;
+                        for (int d = 0; d < 3; d++) {
+                            BYTE* qd = *(BYTE**)(pd + 0x10 + 4 * d);
+                            if (!qd) { have = false; break; }
+                            for (int fl = 0; fl < 16; fl++) if (getQ(qd, 0x28, fl)) mask[d] |= 1u << fl;
+                        }
+                        if (have) {
+                            // bity: 0 nagroda odebrana, 10 (0xA) uzywany przez qol, 13 cel osiagniety, 14 ukonczony teraz, 15 ukonczony wczesniej
+                            const DWORD DONE = (1u << 0) | (1u << 10) | (1u << 13) | (1u << 14) | (1u << 15);
+                            baalVal = (mask[2] & DONE) ? 1 : 0;
+                            Log("[hotkey] quest Baal (flagi 0..15): Normal=0x%04X Nightmare=0x%04X Hell=0x%04X -> Hell %s", mask[0], mask[1], mask[2], baalVal ? "zabity" : "niezabity");
+                        }
+                    }
                 }
             }
             bool baalOk = !inGame || baalVal == 1;
