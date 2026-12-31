@@ -158,25 +158,15 @@ static void WriteLabel(wchar_t* dst, const wchar_t* src) {
     DWORD op;
     if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
 }
-// Oba stany maja te sama dlugosc i jawny kolor: \xFF c 6 = czarny, \xFF c ; = fioletowy. Bez spacji (gra liczy je do szerokosci i psuje wysrodkowanie).
-static const wchar_t* T1() { return tzk::g_want ? L"\x00FF" L"c;TERROR" : L"\x00FF" L"c6TERROR"; }   // 1. linia (limit 10 znakow w tablicy napisow)
-static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"\x00FF" L"c6ZONE"; }     // 2. linia (limit 9 znakow)
-static volatile LONG g_pending;   // 1 = trzeba odswiezyc 1. linie kontrolki (robi to straznik, nie samo klikniecie)
-static wchar_t g_own[16];      // wlasny bufor tekstu 1. linii (nie wskaznik do tablicy gry)
+// Tylko 2. linia (ZONE) zmienia kolor: gra czyta ja z tablicy napisow przy kazdym rysowaniu, wiec zmiana jest natychmiastowa.
+// 1. linia (TERROR) zostaje zawsze oryginalnie czarna - zmiana jej na zywo (D2Win#10086) konczy sie bledem gry 'Unrecoverable internal error'.
+static const wchar_t* T1() { return L"TERROR"; }                                                        // 1. linia (limit 10 znakow)
+static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE" : L"ZONE"; }                      // 2. linia (limit 9 znakow)
 void Refresh(bool touchControl) {
     (void)touchControl;
     if (!g_ok || !g_l1 || !g_l2) return;
     __try { WriteLabel(g_l1, T1()); WriteLabel(g_l2, T2()); }       // 2. linia jest czytana z tablicy przy kazdym rysowaniu
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu w tablicy"); }
-}
-// 1. linia jest kopiowana do kontrolki przy tworzeniu ekranu: odswiezamy ja z watku straznika, PO zakonczeniu klikniecia
-// (z wnetrza klikniecia gra sie wywalala). D2Win#10086, fastcall: ecx = kontrolka, edx = tekst.
-static void DoLive() {
-    if (!g_base || !g_setText) return;
-    __try {
-        void* ctrl = *(void**)(g_base + RVA_CTRL);
-        if (ctrl) { wcsncpy(g_own, T1(), 15); g_own[15] = 0; Log("[menu] SetText 1. linii..."); g_setText(ctrl, g_own); Log("[menu] SetText 1. linii ok"); }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy odswiezaniu 1. linii na zywo"); }
 }
 static int __stdcall OnClick(int) {
     tzk::g_want = tzk::g_want ? 0 : 1;
@@ -184,8 +174,7 @@ static int __stdcall OnClick(int) {
     tzk::SaveWant();
     Log("[menu] klik: krok 2 (zapisano)");
     Refresh(false);
-    InterlockedExchange(&g_pending, 1);
-    Log("[menu] klik: krok 3 (napisy w tablicy zmienione, odswiezenie 1. linii zaplanowane) - koniec");
+    Log("[menu] klik: krok 3 (napisy w tablicy zmienione) - koniec");
     return 1;
 }
 // Pilnuje ekranu menu w petli: po wejsciu do gry i powrocie gra laduje D2Launch/napisy od nowa i przywraca oryginaly,
@@ -212,7 +201,6 @@ static DWORD WINAPI Worker(LPVOID) {
     for (int i = 0; i < 6000 && !(lang = GetModuleHandleA("D2Lang.dll")); i++) Sleep(10);
     for (int i = 0; i < 3000 && !(win = GetModuleHandleA("D2Win.dll")); i++) Sleep(10);
     if (!lang || !win) { Log("[menu] brak D2Lang/D2Win"); return 0; }
-    g_setText = (SetTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10086);
     typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
     GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
     if (!getStr) { Log("[menu] brak D2Lang#10004"); return 0; }
@@ -220,7 +208,6 @@ static DWORD WINAPI Worker(LPVOID) {
     bool loggedStr = false;
     for (;;) {
         Sleep(100);
-        if (InterlockedExchange(&g_pending, 0)) { Sleep(150); DoLive(); }
         HMODULE l = GetModuleHandleA("D2Launch.dll");
         if (!l) { g_ok = 0; g_l1 = g_l2 = 0; loggedStr = false; continue; }
         PatchLaunch((BYTE*)l);
@@ -344,7 +331,6 @@ static int   g_seconds = 10;
 static int   g_fontTitle = 1, g_fontName = 4;
 static int   g_colTitle = 11, g_colName = 0;   // 11 = fioletowy, 0 = bialy
 static int   g_yPercent = 16;
-static int   g_titleDx = 16;     // korekta poziomia tytulu (GetTextSize daje dla tej czcionki za duza szerokosc)
 static wchar_t g_title[64] = L"TERROR ZONE";
 
 // stan
@@ -512,9 +498,9 @@ static void Draw() {
         if (W < 320 || W > 8000 || H < 200 || H > 5000) return;
         int y = H * g_yPercent / 100;
 
-        DWORD old = g_setFont((DWORD)g_fontTitle);
+        DWORD old = g_setFont((DWORD)g_fontName);       // tytul tez czcionka nazwy strefy: ta sama szerokosc = ten sam srodek
         int w1 = TextWidth(g_title);
-        g_drawText(g_title, (W - w1) / 2 + g_titleDx, y, (DWORD)g_colTitle, 0);
+        g_drawText(g_title, (W - w1) / 2, y, (DWORD)g_colTitle, 0);
 
         g_setFont((DWORD)g_fontName);
         int maxw = W * 9 / 10;
@@ -588,7 +574,6 @@ static DWORD WINAPI Worker(LPVOID) {
     g_terrSeconds = GetPrivateProfileIntA("banner", "terrorized_seconds", 6, ini);
     g_terrY     = GetPrivateProfileIntA("banner", "terrorized_y_percent", 30, ini);
     { char tt[40]; GetPrivateProfileStringA("banner", "terrorized_text", "Terrorized", tt, sizeof tt, ini); int q = 0; for (; q < 39 && tt[q]; q++) g_terrText[q] = (wchar_t)(unsigned char)tt[q]; g_terrText[q] = 0; }
-    g_titleDx   = GetPrivateProfileIntA("banner", "title_dx", 16, ini);
     char t[64]; GetPrivateProfileStringA("banner", "title", "TERROR ZONE", t, sizeof t, ini);
     for (int i = 0; i < 63; i++) { g_title[i] = (wchar_t)(unsigned char)t[i]; if (!t[i]) break; }
     g_title[63] = 0;
