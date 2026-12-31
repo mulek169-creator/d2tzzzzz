@@ -158,16 +158,21 @@ static void WriteLabel(wchar_t* dst, const wchar_t* src) {
     DWORD op;
     if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
 }
-// Bez spacji na koncu: gra liczy je do szerokosci napisu i przesuwa tekst w lewo od srodka przycisku.
-static const wchar_t* T1() { return tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR"; }   // 1. linia (limit 10 znakow w tablicy napisow)
-static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE"; }     // 2. linia (limit 9 znakow)
+// Oba stany maja te sama dlugosc i jawny kolor: \xFF c 6 = czarny, \xFF c ; = fioletowy. Bez spacji (gra liczy je do szerokosci i psuje wysrodkowanie).
+static const wchar_t* T1() { return tzk::g_want ? L"\x00FF" L"c;TERROR" : L"\x00FF" L"c6TERROR"; }   // 1. linia (limit 10 znakow w tablicy napisow)
+static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"\x00FF" L"c6ZONE"; }     // 2. linia (limit 9 znakow)
+static volatile LONG g_pending;   // 1 = trzeba odswiezyc 1. linie kontrolki (robi to straznik, nie samo klikniecie)
 static wchar_t g_own[16];      // wlasny bufor tekstu 1. linii (nie wskaznik do tablicy gry)
 void Refresh(bool touchControl) {
+    (void)touchControl;
     if (!g_ok || !g_l1 || !g_l2) return;
     __try { WriteLabel(g_l1, T1()); WriteLabel(g_l2, T2()); }       // 2. linia jest czytana z tablicy przy kazdym rysowaniu
-    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu w tablicy"); return; }
-    if (!touchControl || !g_base || !g_setText) return;
-    // 1. linia jest kopiowana do kontrolki przy tworzeniu ekranu, wiec odswiezamy ja na zywo (D2Win#10086, fastcall: ecx=kontrolka, edx=tekst)
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu w tablicy"); }
+}
+// 1. linia jest kopiowana do kontrolki przy tworzeniu ekranu: odswiezamy ja z watku straznika, PO zakonczeniu klikniecia
+// (z wnetrza klikniecia gra sie wywalala). D2Win#10086, fastcall: ecx = kontrolka, edx = tekst.
+static void DoLive() {
+    if (!g_base || !g_setText) return;
     __try {
         void* ctrl = *(void**)(g_base + RVA_CTRL);
         if (ctrl) { wcsncpy(g_own, T1(), 15); g_own[15] = 0; Log("[menu] SetText 1. linii..."); g_setText(ctrl, g_own); Log("[menu] SetText 1. linii ok"); }
@@ -178,8 +183,9 @@ static int __stdcall OnClick(int) {
     Log("[menu] klik: krok 1 (stan zmieniony: %s)", tzk::g_want ? "ON" : "OFF");
     tzk::SaveWant();
     Log("[menu] klik: krok 2 (zapisano)");
-    Refresh(true);
-    Log("[menu] klik: krok 3 (napisy zmienione) - koniec");
+    Refresh(false);
+    InterlockedExchange(&g_pending, 1);
+    Log("[menu] klik: krok 3 (napisy w tablicy zmienione, odswiezenie 1. linii zaplanowane) - koniec");
     return 1;
 }
 // Pilnuje ekranu menu w petli: po wejsciu do gry i powrocie gra laduje D2Launch/napisy od nowa i przywraca oryginaly,
@@ -214,6 +220,7 @@ static DWORD WINAPI Worker(LPVOID) {
     bool loggedStr = false;
     for (;;) {
         Sleep(100);
+        if (InterlockedExchange(&g_pending, 0)) { Sleep(150); DoLive(); }
         HMODULE l = GetModuleHandleA("D2Launch.dll");
         if (!l) { g_ok = 0; g_l1 = g_l2 = 0; loggedStr = false; continue; }
         PatchLaunch((BYTE*)l);
