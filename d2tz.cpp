@@ -63,6 +63,27 @@ static void SaveWant() {
     char v[4]; wsprintfA(v, "%d", (int)g_want);
     WritePrivateProfileStringA("hotkey", "enabled", v, g_ini);
 }
+// Quest 'Eve of Destruction' (Baal) w Hellu czytamy z pliku zapisu postaci Save\<nazwa>.d2s (to ten sam plik, z ktorego gra wczytuje postac).
+// Format: od 0x14F naglowek 'Woo!' (10 B), potem 3 x 96 B (Normal, Nightmare, Hell), kazdy 48 slow; Akt V = slowa 32..41, Eve of Destruction = slowo 40.
+// Ukonczony quest ma bity 0x0001 i 0x1000 (u postaci z Baalem w Hellu: 0x175D, bez Baala: 0).
+// Zwraca 1 = zabity, 0 = nie, -1 = nie udalo sie odczytac.
+static int BaalFromSave(const char* name) {
+    char path[MAX_PATH * 2]; DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (!n) return -1;
+    char* sl = strrchr(path, '\\'); if (!sl) return -1; *sl = 0;
+    char file[MAX_PATH * 2]; _snprintf(file, sizeof(file) - 1, "%s\\Save\\%s.d2s", path, name); file[sizeof(file) - 1] = 0;
+    HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { Log("[hotkey] nie moge otworzyc zapisu postaci: %s", file); return -1; }
+    static BYTE buf[0x14F + 10 + 3 * 96 + 16]; DWORD rd = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf), &rd, NULL); CloseHandle(h);
+    if (!ok || rd < 0x14F + 10 + 3 * 96) { Log("[hotkey] zapis postaci za krotki (%lu B)", (unsigned long)rd); return -1; }
+    if (memcmp(buf + 0x14F, "Woo!", 4) != 0) { Log("[hotkey] zapis postaci: brak naglowka questow 'Woo!'"); return -1; }
+    const BYTE* hell = buf + 0x14F + 10 + 2 * 96;
+    unsigned w = hell[80] | (hell[81] << 8);
+    int done = (w & 0x0001) && (w & 0x1000);
+    Log("[hotkey] zapis %s: quest Baal w Hellu = 0x%04X -> %s", file, w, done ? "zabity" : "niezabity");
+    return done ? 1 : 0;
+}
 static DWORD WINAPI Worker(LPVOID) {
     char kb[32]; GetPrivateProfileStringA("hotkey", "key", "", kb, sizeof(kb), g_ini);
     int vk = ParseKey(kb);
@@ -79,44 +100,29 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!ok) { Log("[hotkey] qol.dll to nie ta wersja - klawisz wylaczony"); return 0; }
     g_q = q; g_ready = 1;
     Log("[hotkey] gotowe, zmienna terrorzone=%d", *(volatile int*)(q + Q_ENABLE));
-    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1;
-    typedef int (__stdcall *QuestFn)(void*, int, int); QuestFn getQ = 0;
+    bool wasDown = false, wasIn = false; int lastEff = -1; DWORD baalSince = 0; int baalLogged = 0; int baalVal = -1, baalFails = 0;
     for (;;) {
         Sleep(40);
         __try {
             volatile int* f = (volatile int*)(q + Q_ENABLE);
             bool inGame = *(DWORD*)((BYTE*)client + OFF_INGAME) == 1;
-            // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu. Czytamy to sami (niezaleznie od [glow] w qol.ini), tak samo jak qol.dll:
-            // D2Common#10156(0x27ac)(pHellQuest, 0x28 = quest Eve of Destruction, 0xA = ukonczony) != 0, gdzie
-            // pHellQuest = *(*(UnitAny*+0x14 = PlayerData)+0x18).
-            if (inGame && !wasIn) { baalVal = -1; baalSince = GetTickCount(); baalLogged = 0; }
+            // TZ dziala tylko dla postaci, ktora zabila Baala w Hellu: odczyt z pliku Save\<postac>.d2s (BaalFromSave), raz po wejsciu do gry.
+            if (inGame && !wasIn) { baalVal = -1; baalFails = 0; baalSince = GetTickCount(); baalLogged = 0; }
             wasIn = inGame;
-            if (inGame && baalVal < 0 && GetTickCount() - baalSince > 1500) {      // chwila po wejsciu, zeby dane postaci byly wczytane
+            if (inGame && baalVal < 0 && GetTickCount() - baalSince > 1500) {      // chwila po wejsciu, zeby postac byla wczytana
                 BYTE* pl = ((BYTE*(__stdcall*)(void))((BYTE*)client + 0x613C0))();
-                if (pl) {
-                    BYTE* pd = *(BYTE**)(pl + 0x14);
-                    if (!getQ) { HMODULE cm = GetModuleHandleA("D2Common.dll"); if (cm) getQ = (QuestFn)GetProcAddress(cm, (LPCSTR)(ULONG_PTR)0x27AC); }
-                    if (pd && getQ) {
-                        // pNormal/pNightmare/pHell = PlayerData+0x10/+0x14/+0x18. Dla kazdego logujemy maske flag 0..15 questa 0x28 (Eve of Destruction).
-                        DWORD mask[3] = {0, 0, 0}; bool have = true;
-                        for (int d = 0; d < 3; d++) {
-                            BYTE* qd = *(BYTE**)(pd + 0x10 + 4 * d);
-                            if (!qd) { have = false; break; }
-                            for (int fl = 0; fl < 16; fl++) if (getQ(qd, 0x28, fl)) mask[d] |= 1u << fl;
-                        }
-                        if (have) {
-                            // bity: 0 nagroda odebrana, 10 (0xA) uzywany przez qol, 13 cel osiagniety, 14 ukonczony teraz, 15 ukonczony wczesniej
-                            const DWORD DONE = (1u << 0) | (1u << 10) | (1u << 13) | (1u << 14) | (1u << 15);
-                            baalVal = (mask[2] & DONE) ? 1 : 0;
-                            Log("[hotkey] quest Baal (flagi 0..15): Normal=0x%04X Nightmare=0x%04X Hell=0x%04X -> Hell %s", mask[0], mask[1], mask[2], baalVal ? "zabity" : "niezabity");
-                        }
-                    }
+                BYTE* pd = pl ? *(BYTE**)(pl + 0x14) : 0;                          // PlayerData: na poczatku nazwa postaci (char[16])
+                if (pd) {
+                    char nm[20] = {0}; memcpy(nm, pd, 16); nm[16] = 0;
+                    baalVal = BaalFromSave(nm);
+                    baalSince = GetTickCount();
+                    if (baalVal < 0 && ++baalFails >= 3) baalVal = 0;                 // 3 nieudane proby: zostaje zablokowane
                 }
             }
             bool baalOk = !inGame || baalVal == 1;
             int eff = (g_want && baalOk) ? 1 : 0;
             if (inGame && eff != lastEff) { Log("[hotkey] w grze: zadane=%d, Baal w Hellu=%s -> Terror Zone %s", (int)g_want, baalVal < 0 ? "brak odczytu" : (baalOk ? "tak" : "nie"), eff ? "ON" : "OFF"); lastEff = eff; }
-            if (inGame && baalVal < 0 && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez odczytu questa Baala (brak gracza/danych questa lub D2Common#10156)"); }
+            if (inGame && baalVal < 0 && !baalLogged && GetTickCount() - baalSince > 15000) { baalLogged = 1; Log("[hotkey] 15 s w grze bez odczytu questa Baala (plik zapisu postaci)"); }
             if (*f != eff) { *f = eff; }                                       // qol.ini moze ustawic inaczej po starcie: trzymamy zadany stan
             bool down = vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
             if (down && !wasDown && inGame) {
@@ -152,21 +158,28 @@ static void WriteLabel(wchar_t* dst, const wchar_t* src) {
     DWORD op;
     if (VirtualProtect(dst, 64, PAGE_READWRITE, &op)) { wcscpy(dst, src); VirtualProtect(dst, 64, op, &op); }
 }
-static const wchar_t* T1() { return tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR   "; }   // 1. linia (limit 10 znakow w tablicy napisow)
-static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE  "  : L"ZONE   "; }     // 2. linia (limit 9 znakow)
+// Bez spacji na koncu: gra liczy je do szerokosci napisu i przesuwa tekst w lewo od srodka przycisku.
+static const wchar_t* T1() { return tzk::g_want ? L"\x00FF" L"c;TERROR" : L"TERROR"; }   // 1. linia (limit 10 znakow w tablicy napisow)
+static const wchar_t* T2() { return tzk::g_want ? L"\x00FF" L"c;ZONE"   : L"ZONE"; }     // 2. linia (limit 9 znakow)
+static wchar_t g_own[16];      // wlasny bufor tekstu 1. linii (nie wskaznik do tablicy gry)
 void Refresh(bool touchControl) {
-    (void)touchControl;   // zadnych wywolan funkcji D2Win z wnetrza kliknieciaa (powodowaly crash)
     if (!g_ok || !g_l1 || !g_l2) return;
-    __try { WriteLabel(g_l1, T1()); WriteLabel(g_l2, T2()); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu"); }
+    __try { WriteLabel(g_l1, T1()); WriteLabel(g_l2, T2()); }       // 2. linia jest czytana z tablicy przy kazdym rysowaniu
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy zmianie napisu w tablicy"); return; }
+    if (!touchControl || !g_base || !g_setText) return;
+    // 1. linia jest kopiowana do kontrolki przy tworzeniu ekranu, wiec odswiezamy ja na zywo (D2Win#10086, fastcall: ecx=kontrolka, edx=tekst)
+    __try {
+        void* ctrl = *(void**)(g_base + RVA_CTRL);
+        if (ctrl) { wcsncpy(g_own, T1(), 15); g_own[15] = 0; Log("[menu] SetText 1. linii..."); g_setText(ctrl, g_own); Log("[menu] SetText 1. linii ok"); }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[menu] blad przy odswiezaniu 1. linii na zywo"); }
 }
 static int __stdcall OnClick(int) {
     tzk::g_want = tzk::g_want ? 0 : 1;
     Log("[menu] klik: krok 1 (stan zmieniony: %s)", tzk::g_want ? "ON" : "OFF");
     tzk::SaveWant();
     Log("[menu] klik: krok 2 (zapisano)");
-    Refresh(false);
-    Log("[menu] klik: krok 3 (napisy w tablicy zmienione) - koniec");
+    Refresh(true);
+    Log("[menu] klik: krok 3 (napisy zmienione) - koniec");
     return 1;
 }
 // Pilnuje ekranu menu w petli: po wejsciu do gry i powrocie gra laduje D2Launch/napisy od nowa i przywraca oryginaly,
@@ -193,6 +206,7 @@ static DWORD WINAPI Worker(LPVOID) {
     for (int i = 0; i < 6000 && !(lang = GetModuleHandleA("D2Lang.dll")); i++) Sleep(10);
     for (int i = 0; i < 3000 && !(win = GetModuleHandleA("D2Win.dll")); i++) Sleep(10);
     if (!lang || !win) { Log("[menu] brak D2Lang/D2Win"); return 0; }
+    g_setText = (SetTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)10086);
     typedef wchar_t* (__fastcall *GetStrFn)(DWORD);
     GetStrFn getStr = (GetStrFn)GetProcAddress(lang, (LPCSTR)(ULONG_PTR)10004);
     if (!getStr) { Log("[menu] brak D2Lang#10004"); return 0; }
